@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /api/
+
+Sitemap: https://daysync-app.vercel.app/sitemap.xml

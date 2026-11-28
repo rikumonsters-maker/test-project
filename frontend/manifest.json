@@ -1,6 +1,7 @@
 {
   "name": "DaySync",
   "short_name": "DaySync",
+  "description": "DaySyncは、個人予定・友だちとの予定共有・日程調整・シフト管理・給与計算・家計簿をひとつにまとめた無料のWebアプリです。スマートフォンやPCのブラウザから利用できます。",
   "id": "/",
   "start_url": "./",
   "display": "standalone",
