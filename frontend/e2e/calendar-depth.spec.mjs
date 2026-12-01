@@ -9,11 +9,11 @@ async function screenshot(page, name) {
   await page.screenshot({ path:'test-results/screenshots/' + name, fullPage:false });
 }
 
-async function rect(element) {
-  return element.evaluate(node => {
+async function rect(element, documentPosition = false) {
+  return element.evaluate((node, documentPosition) => {
     const r = node.getBoundingClientRect();
-    return { x:r.x, y:r.y, width:r.width, height:r.height };
-  });
+    return { x:r.x + (documentPosition ? scrollX : 0), y:r.y + (documentPosition ? scrollY : 0), width:r.width, height:r.height };
+  }, documentPosition);
 }
 
 async function assertSameRect(before, after, label) {
@@ -107,17 +107,17 @@ test('shared calendar cells stay aligned while only appointment labels lift', as
   const gridBefore = await page.locator('#group-calendar').evaluate(el =>
     [...el.querySelectorAll('.calendar-day')].map(node => {
       const r = node.getBoundingClientRect();
-      return { x:r.x, y:r.y, width:r.width, height:r.height };
+      return { x:r.x+scrollX, y:r.y+scrollY, width:r.width, height:r.height };
     }));
   await screenshot(page, 'shared-calendar-grid-before.png');
 
   const neutralDay = page.locator('#group-calendar .calendar-day:not(.outside):not(.today):not(.selected)').first();
-  const neutralBefore = await rect(neutralDay);
-  const neutralBox = await neutralDay.boundingBox();
-  await page.mouse.move(neutralBox.x + neutralBox.width / 2, neutralBox.y + neutralBox.height / 2);
+  await neutralDay.scrollIntoViewIfNeeded();
+  const neutralBefore = await rect(neutralDay,true);
+  await neutralDay.hover();
   await expect.poll(() => neutralDay.evaluate(el => getComputedStyle(el).boxShadow)).toContain('inset');
   expect(await neutralDay.evaluate(el => getComputedStyle(el).transform)).toBe('none');
-  await assertSameRect(neutralBefore, await rect(neutralDay), 'shared day cell hover');
+  await assertSameRect(neutralBefore, await rect(neutralDay,true), 'shared day cell hover');
   await screenshot(page, 'shared-calendar-cell-hover.png');
 
   const hovered = await hoverLabel(page, busyLabel);
@@ -133,7 +133,7 @@ test('shared calendar cells stay aligned while only appointment labels lift', as
   const gridAfter = await page.locator('#group-calendar').evaluate(el =>
     [...el.querySelectorAll('.calendar-day')].map(node => {
       const r = node.getBoundingClientRect();
-      return { x:r.x, y:r.y, width:r.width, height:r.height };
+      return { x:r.x+scrollX, y:r.y+scrollY, width:r.width, height:r.height };
     }));
   expect(gridAfter).toEqual(gridBefore);
 
