@@ -136,7 +136,14 @@ test('same account in two isolated storage areas safely migrates 4,930 yen and c
     await b.locator('#save-expense').click();
     await expect(state(b)).toHaveText('競合あり');
     await expect(total(b)).toContainText('10,130');
+    const committedDeletion = a.waitForResponse(response=>
+      new URL(response.url()).pathname === '/api/expenses/operations' &&
+      response.request().postDataJSON()?.operations?.some(operation=>operation.action==='delete'));
     await a.getByRole('button',{name:'独立した同額の明細を削除',exact:true}).click();
+    // The prior sync status can still be visible while the new deletion is queued.
+    const receipt = await committedDeletion;
+    expect(receipt.status()).toBe(200);
+    expect((await receipt.json()).outcomes[0]).toMatchObject({outcome:'applied',record:{deleted:true}});
     await expect(state(a)).toHaveText('同期済み');
     await refresh(b);
     await expect(total(b)).toContainText('4,930');
