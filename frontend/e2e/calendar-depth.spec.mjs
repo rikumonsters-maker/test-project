@@ -115,13 +115,8 @@ test('shared calendar cells stay aligned while only appointment labels lift', as
   const neutralBefore = await rect(neutralDay);
   const neutralBox = await neutralDay.boundingBox();
   await page.mouse.move(neutralBox.x + neutralBox.width / 2, neutralBox.y + neutralBox.height / 2);
-  const neutralStyle = await neutralDay.evaluate(el => ({
-    transform:getComputedStyle(el).transform,
-    shadow:getComputedStyle(el).boxShadow,
-    background:getComputedStyle(el).backgroundColor,
-  }));
-  expect(neutralStyle.transform).toBe('none');
-  expect(neutralStyle.shadow).toContain('inset');
+  await expect.poll(() => neutralDay.evaluate(el => getComputedStyle(el).boxShadow)).toContain('inset');
+  expect(await neutralDay.evaluate(el => getComputedStyle(el).transform)).toBe('none');
   await assertSameRect(neutralBefore, await rect(neutralDay), 'shared day cell hover');
   await screenshot(page, 'shared-calendar-cell-hover.png');
 
@@ -260,9 +255,10 @@ test('calendar detail depth runs only for changed dates, updates immediately, an
   await selected.click();
   expect(await page.evaluate(() => window.__calendarDetailAnimations.length)).toBe(0);
 
-  const days = calendar.locator('.calendar-day:not(.outside)');
-  const firstTarget = days.nth(1);
-  const secondTarget = days.nth(2);
+  // The deep link opens today. Keep the targets distinct even on the 2nd of the month.
+  const days = calendar.locator('.calendar-day:not(.outside):not(.today)');
+  const firstTarget = days.nth(0);
+  const secondTarget = days.nth(1);
   const gridBefore = await calendarRects(calendar);
   const initialDateLabel = await panel.locator('#group-date').textContent();
   await page.evaluate(() => { window.__pauseCalendarDetailAnimations = true; });
@@ -291,7 +287,7 @@ test('calendar detail depth runs only for changed dates, updates immediately, an
   await expect(secondTarget).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => page.locator('#group-date').textContent()).not.toBe(previousDateLabel);
   const secondDateLabel = await panel.locator('#group-date').textContent();
-  const latestTarget = days.nth(3);
+  const latestTarget = days.nth(2);
   await latestTarget.click();
   await expect(latestTarget).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => page.locator('#group-date').textContent()).not.toBe(secondDateLabel);
