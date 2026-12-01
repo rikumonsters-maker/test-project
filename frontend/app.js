@@ -161,11 +161,12 @@ function status(element, type, icon, headingText, message) {
   content.append(heading, text);
   element.replaceChildren(iconNode, content);
 }
-async function requestJson(path, { method = "POST", payload, signal } = {}) {
+async function requestJson(path, { method = "POST", payload, signal, cache } = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     credentials:"include",
     signal,
+    cache,
     headers:{ "Content-Type":"application/json" },
     body:payload === undefined ? undefined : JSON.stringify(payload),
   });
@@ -313,6 +314,7 @@ const app = {
   status,
   requestJson,
   getCurrentUserId:() => currentUser?.id,
+  onExpenseOwnerChanged:showExpiredSession,
   getCurrentUserDisplayName:() => currentUser?.displayName,
   postJson,
   QrScanner,
@@ -332,6 +334,12 @@ const calendar = initCalendar(app);
 app.personalSyncReady = false;
 let personalSync = null;
 app.scheduleBudget = budget.schedule;
+app.refreshRestoredShifts = () => {
+  $("hourly").value = state.hourly;
+  shift.renderForm();
+  shift.renderCalendar();
+  shift.renderSummary();
+};
 let profile = null;
 let notificationCenter = null;
 let homeCards = null;
@@ -341,7 +349,7 @@ let currentShiftFocusMode = "shift";
 let isRestoringHistory = false;
 
 function setMoneyView(viewName, { focusMode = currentShiftFocusMode } = {}) {
-  if (!activateMoneyView(document,viewName,{onBudget:()=>budget.refresh(),onShift:()=>{shift.renderCalendar();shift.renderForm();shift.renderSummary();}})) return;
+  if (!activateMoneyView(document,viewName,{onBudget:()=>budget.open(),onShift:()=>{shift.renderCalendar();shift.renderForm();shift.renderSummary();}})) return;
   activeMoneyView = viewName;
   const shiftPage = $("page-shift");
   if (shiftPage && viewName === "shift") {
@@ -504,6 +512,7 @@ async function importLegacy() {
 
 async function startApp(user) {
   currentUser = user;
+  try { localStorage.setItem("daysync-session-owner", user.id); } catch { /* API responses still verify the owner. */ }
   syncStorageWarning = "";
   syncStatusMessage = "";
   activeStorageKey = userStorageKey(user.id);
@@ -629,6 +638,7 @@ async function startApp(user) {
   });
   shift.init();
   budget.init();
+  budget.startSession(user.id);
   shared.init();
   calendar.init();
   if (!homeCards) {
@@ -672,6 +682,7 @@ async function startApp(user) {
       $("account-icon").textContent = icon || "🌿";
     },
     onLogout:() => {
+      try { localStorage.removeItem("daysync-session-owner"); } catch { /* Session revocation is handled by the API. */ }
       window.dispatchEvent(new Event("daysync:logout"));
       notificationCenter?.stop();
       currentUser = null;
@@ -818,6 +829,9 @@ $("personal-backup-import-file").addEventListener("change", async (event) => {
   }
 });
 document.addEventListener("visibilitychange",()=> {if(!document.hidden && currentUser) void personalSync?.sync();});
+window.addEventListener("storage", event => {
+  if (event.key === "daysync-session-owner" && currentUser && event.newValue !== currentUser.id) showExpiredSession();
+});
 window.addEventListener("online",()=> {if(currentUser) void personalSync?.sync();});
 window.addEventListener("focus",()=> {if(currentUser) void personalSync?.sync();});
 setInterval(()=> {if(!document.hidden && currentUser) void personalSync?.sync();},60000);

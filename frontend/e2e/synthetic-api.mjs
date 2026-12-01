@@ -31,6 +31,7 @@ export function syntheticApi({legacyEnabled=false,acknowledged=false,includeExpi
       state.requests.push({path,method:request.method(),body});
       let status=200,data={};
       if(path==='/api/auth/me') data={user};
+      else if(path==='/api/expenses/sync') data={ownerId:user.id,active:false,records:[],cursor:0,hasMore:false};
       else if(path===groupErrorPath) {status=422;data={error:'合成テストのグループエラーです。'};}
       else if(path==='/api/groups/create') data={membership:{groupId:'synthetic-created-group',memberId:'created-member',memberName:body.memberName,
         groupName:body.name,inviteCode:'MP-CREATED',memberCount:1}};

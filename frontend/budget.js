@@ -1,15 +1,23 @@
 import { EXPENSE_CATEGORIES, expenseBreakdown, expenseTrend, incomeForecast, shiftIncomeForMonth } from "./budget-charts.mjs";
 import { initFormDialog } from "./form-dialog.mjs";
+import { initFinancePanel } from "./finance-panel.mjs";
 
 export function initBudget(app) {
   const { $, state, view, formatMoney, changeMonth, status, postJson, renderMonthCalendar, makeId } = app;
-  const expenseTotal = (expenses) => expenses.reduce((total, expense) => total + Number(expense.amount || 0), 0);
+  const expenseTotal = (expenses) => expenses.reduce((total, expense) => total + Number(expense?.amount || 0), 0);
   const chartColors = ["#16876a", "#4379c0", "#a15bb0", "#d48635", "#c95874", "#789042", "#747e8a"];
   const svgNS = "http://www.w3.org/2000/svg";
   const categoryBreakdownPreferenceKey = "daysync-expense-category-list";
   const expenseTrendPreferenceKey = "daysync-expense-trend";
   let selectedCategory = null;
   let expenseDialog = null;
+  let finance = null;
+  let editingVersion = 0;
+  const expenseMap = () => finance?.sync.visibleExpenses() ?? state.expenses;
+  const entriesForDate = (expenses,date) => Array.isArray(expenses[date]) ? expenses[date] : [];
+  const monthKey = month => `${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}`;
+  const allowZero = key => !finance || finance.sync.canShowZero(key);
+  const amountText = (value,key) => value || allowZero(key) ? formatMoney(value) : '未取得';
 
   function setDisclosureExpanded(toggleId, contentId, preferenceKey, label, expanded, persist = false) {
     const toggle = $(toggleId);
@@ -46,10 +54,13 @@ export function initBudget(app) {
 
   function renderCharts() {
     if (!$('expense-donut') || $('page-budget')?.hidden || $('page-money')?.hidden || $('app-root')?.hidden) return;
-    const { amounts, total, count } = expenseBreakdown(state.expenses, view.budgetMonth);
+    const expenses = expenseMap();
+    const { amounts, total, count } = expenseBreakdown(expenses, view.budgetMonth);
+    const month = monthKey(view.budgetMonth);
+    const known = total > 0 || allowZero(month);
     const donut = $('expense-donut');
     donut.replaceChildren();
-    donut.setAttribute('aria-label', `${view.budgetMonth.getMonth()+1}月の記録済み支出 ${formatMoney(total)}`);
+    donut.setAttribute('aria-label', `${view.budgetMonth.getMonth()+1}月の記録済み支出 ${amountText(total,month)}`);
     const track = document.createElementNS(svgNS, 'circle');
     track.setAttribute('cx','64'); track.setAttribute('cy','64'); track.setAttribute('r','46');
     track.setAttribute('fill','none'); track.setAttribute('stroke','var(--line)'); track.setAttribute('stroke-width','19');
@@ -66,7 +77,7 @@ export function initBudget(app) {
       segment.setAttribute('pathLength','100'); segment.setAttribute('transform','rotate(-90 64 64)');
       donut.append(segment); offset += amount / total * 100;
     });
-    $('expense-donut-total').textContent = formatMoney(total);
+    $('expense-donut-total').textContent = amountText(total,month);
     const list = $('expense-category-chart-list'); list.replaceChildren();
     EXPENSE_CATEGORIES.forEach((category,index) => {
       const item = document.createElement('li');
@@ -75,13 +86,14 @@ export function initBudget(app) {
       const label = document.createElement('span'); label.className='chart-category-name';
       const swatch = document.createElement('i'); swatch.className='chart-swatch'; swatch.style.backgroundColor=chartColors[index]; swatch.setAttribute('aria-hidden','true');
       label.append(swatch,document.createTextNode(category));
-      const value = document.createElement('strong'); value.textContent=`${formatMoney(amounts[category])} · ${total ? (amounts[category]/total*100).toFixed(1) : '0.0'}%`;
+      const value = document.createElement('strong'); value.textContent=known
+        ? `${formatMoney(amounts[category])} · ${total ? (amounts[category]/total*100).toFixed(1) : '0.0'}%` : '未取得';
       button.append(label,value);
       button.addEventListener('click',()=>{selectedCategory=category; list.querySelectorAll('button').forEach(node=>node.setAttribute('aria-pressed',String(node===button)));});
       item.append(button); list.append(item);
     });
-    $('expense-chart-empty').hidden = count > 0;
-    const trend = expenseTrend(state.expenses,view.budgetMonth);
+    $('expense-chart-empty').hidden = count > 0 || !known;
+    const trend = expenseTrend(expenses,view.budgetMonth);
     const max = Math.max(1,...trend.map(entry=>entry.total));
     const bars = $('expense-trend-bars'); bars.replaceChildren();
     for (const entry of trend) {
@@ -89,18 +101,19 @@ export function initBudget(app) {
       const label = document.createElement('span'); label.className='chart-month-label'; label.textContent=`${entry.month.getFullYear()}年${entry.month.getMonth()+1}月`;
       const bar = document.createElement('span'); bar.className='chart-month-bar';
       const fill = document.createElement('span'); fill.className='chart-month-fill'; fill.style.width=`${entry.total/max*100}%`; bar.append(fill);
-      const value = document.createElement('strong'); value.textContent=entry.count ? formatMoney(entry.total) : '記録なし';
+      const value = document.createElement('strong'); value.textContent=entry.count ? formatMoney(entry.total)
+        : allowZero(monthKey(entry.month)) ? '記録なし' : '未取得';
       item.append(label,bar,value); bars.append(item);
     }
     const income = incomeForecast(state,view.budgetMonth);
     const comparison = $('expense-income-comparison');
     const forecast = $('expense-income-forecast');
     forecast.textContent=income===null ? '未設定' : formatMoney(income);
-    $('expense-income-spent').textContent=formatMoney(total);
+    $('expense-income-spent').textContent=amountText(total,month);
     const denominator=Math.max(1,income||0,total);
     $('expense-income-bar').style.width=`${income===null?0:income/denominator*100}%`;
     $('expense-spent-bar').style.width=`${total/denominator*100}%`;
-    comparison.hidden = income===null;
+    comparison.hidden = income===null || !known;
     $('expense-income-note').textContent = income===null
       ? '表示月の収入見込みを比較できません。過去月の収入実績は保存していません。'
       : '収入は見込み額、支出は記録済みの金額です。固定費の設定額と貯金目標は支出に加えていません。';
@@ -112,12 +125,17 @@ export function initBudget(app) {
       $('income').value=estimate===null?'':String(Math.round(estimate));
     }
     $("expense-month-total-label").textContent = `${view.budgetMonth.getMonth() + 1}月の支出合計`;
-    $("expense-month-total").textContent = formatMoney(expenseBreakdown(state.expenses,view.budgetMonth).total);
+    const expenses = expenseMap();
+    $("expense-month-total").textContent = amountText(expenseBreakdown(expenses,view.budgetMonth).total,monthKey(view.budgetMonth));
     renderMonthCalendar({
       calendarId:"expense-calendar",
       month:view.budgetMonth,
       selectedDate:view.expenseDate,
       mode:"expense",
+      getEntries:key => {
+        const total = expenseTotal(entriesForDate(expenses,key));
+        return total ? formatMoney(total) : '';
+      },
       onSelect:(key, date) => {
         view.expenseDate = key;
         if (date.getMonth() !== view.budgetMonth.getMonth() || date.getFullYear() !== view.budgetMonth.getFullYear()) {
@@ -129,16 +147,16 @@ export function initBudget(app) {
     });
   }
   function renderDay() {
-    const expenses = Array.isArray(state.expenses[view.expenseDate]) ? state.expenses[view.expenseDate] : [];
+    const expenses = entriesForDate(expenseMap(),view.expenseDate).filter(Boolean);
     $("expense-date").textContent = app.dateLabel.format(app.parseDate(view.expenseDate));
     $("expense-form-date").textContent = `登録日：${app.dateLabel.format(app.parseDate(view.expenseDate))}`;
-    $("expense-day-total").textContent = formatMoney(expenseTotal(expenses));
+    $("expense-day-total").textContent = amountText(expenseTotal(expenses),view.expenseDate);
     const list = $("expense-list");
     list.replaceChildren();
     if (!expenses.length) {
       const empty = document.createElement("li");
       empty.className = "empty-state";
-      empty.textContent = "この日の支出はありません。";
+      empty.textContent = allowZero(view.expenseDate) ? "この日の支出はありません。" : "この日の支出は未取得です。";
       list.append(empty);
       return;
     }
@@ -168,7 +186,7 @@ export function initBudget(app) {
       remove.className = "delete-expense";
       remove.textContent = "削除";
       remove.setAttribute("aria-label", `${expense.note || expense.category}を削除`);
-      remove.addEventListener("click", () => deleteExpense(expense.id));
+      remove.addEventListener("click", () => void deleteExpense(expense));
       main.append(note, category);
       actions.append(edit, remove);
       row.append(main, amount, actions);
@@ -177,6 +195,7 @@ export function initBudget(app) {
   }
   function editExpense(expense, trigger) {
     view.editingExpenseId = expense.id;
+    editingVersion = expense.version ?? 0;
     $("expense-amount").value = expense.amount;
     $("expense-category").value = expense.category;
     $("expense-note").value = expense.note || "";
@@ -188,6 +207,7 @@ export function initBudget(app) {
   }
   function resetExpenseForm() {
     view.editingExpenseId = null;
+    editingVersion = 0;
     $("expense-form").reset();
     $("expense-category").value = app.CATEGORIES[0];
     $("save-expense").textContent = "支出を追加";
@@ -197,7 +217,7 @@ export function initBudget(app) {
     $("expense-form-error").textContent = "";
     $("expense-form-date").textContent = `登録日：${app.dateLabel.format(app.parseDate(view.expenseDate))}`;
   }
-  function submitExpense(event) {
+  async function submitExpense(event) {
     event.preventDefault();
     const amount = Number($("expense-amount").value);
     const category = $("expense-category").value;
@@ -206,6 +226,27 @@ export function initBudget(app) {
     error.hidden = true;
     if (!Number.isSafeInteger(amount) || amount < 1 || !app.CATEGORIES.includes(category)) {
       error.textContent = "金額とカテゴリを確認してください。";
+      error.hidden = false;
+      return;
+    }
+    const session = finance;
+    const id = view.editingExpenseId || makeId();
+    const date = view.expenseDate;
+    if (finance && (editingVersion || finance.sync.isKnownId(id) ||
+        (!view.editingExpenseId && finance.sync.isActive()))) {
+      const button = $('save-expense');
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        await finance.sync.write(id,{date,amount,category,note},editingVersion);
+        if (finance === session) expenseDialog?.close({ force:true });
+      } catch (cause) {
+        if (finance === session) { error.textContent = cause.message; error.hidden = false; }
+      } finally { button.disabled = false; }
+      return;
+    }
+    if (finance?.sync.status().waitingMigration) {
+      error.textContent = '取り込みが終わってから端末の明細を変更してください。';
       error.hidden = false;
       return;
     }
@@ -220,7 +261,7 @@ export function initBudget(app) {
       }
       expenses[index] = { ...expenses[index], amount, category, note };
     } else {
-      expenses.push({ id:makeId(), amount, category, note });
+      expenses.push({ id, amount, category, note });
     }
     state.expenses[view.expenseDate] = expenses;
     try {
@@ -234,12 +275,29 @@ export function initBudget(app) {
     }
     resetExpenseForm(); renderCalendar(); renderDay(); renderCharts(); schedule(); expenseDialog?.close({ force:true });
   }
-  function deleteExpense(id) {
+  async function deleteExpense({id,version}) {
+    const session = finance;
+    if (finance && (version || finance.sync.isKnownId(id))) {
+      try { await finance.sync.write(id,null,version || 0); }
+      catch (error) { if (finance === session) $('expense-write-error').textContent = error.message; }
+      return;
+    }
+    if (finance?.sync.status().waitingMigration) {
+      $('expense-write-error').textContent = '取り込みが終わってから端末の明細を変更してください。';
+      return;
+    }
+    const previous = state.expenses[view.expenseDate];
     const remaining = (state.expenses[view.expenseDate] || []).filter((expense) => expense.id !== id);
     if (remaining.length) state.expenses[view.expenseDate] = remaining;
     else delete state.expenses[view.expenseDate];
     if (view.editingExpenseId === id) resetExpenseForm();
-    app.saveState(); renderCalendar(); renderDay(); renderCharts(); schedule();
+    try { app.saveState(); }
+    catch {
+      state.expenses[view.expenseDate] = previous;
+      $('expense-write-error').textContent = '支出を削除できませんでした。元の明細を保持しています。';
+      return;
+    }
+    renderCalendar(); renderDay(); renderCharts(); schedule();
   }
   function budgetReady() {
     const income = incomeForecast(state,view.budgetMonth);
@@ -247,9 +305,16 @@ export function initBudget(app) {
   }
   async function calculate() {
     const request = ++view.budgetRequest;
-    const spent = expenseBreakdown(state.expenses,view.budgetMonth).total;
+    const spent = expenseBreakdown(expenseMap(),view.budgetMonth).total;
+    const month = monthKey(view.budgetMonth);
     $("expense-month-total-label").textContent = `${view.budgetMonth.getMonth() + 1}月の支出合計`;
-    $("expense-month-total").textContent = formatMoney(spent);
+    $("expense-month-total").textContent = amountText(spent,month);
+    if (!spent && !allowZero(month)) {
+      $("remaining").textContent = "—";
+      $("daily").textContent = "—";
+      status($("budget-status"), "", "i", "支出は未取得です", "同期の状態を確認してください。");
+      return;
+    }
     if (!budgetReady()) {
       $("remaining").textContent = "—";
       $("daily").textContent = "—";
@@ -293,7 +358,29 @@ export function initBudget(app) {
     view.budgetTimer = setTimeout(calculate, 250);
   }
   function refresh() {
-    renderCalendar(); renderDay(); renderCharts(); schedule();
+    renderCalendar(); renderDay(); schedule();
+  }
+  function open() {
+    refresh();
+    finance?.open();
+  }
+  function startSession(ownerId) {
+    finance?.close();
+    finance = initFinancePanel(app,ownerId,{
+      onOwnerChanged:app.onExpenseOwnerChanged,
+      onChange:()=>{
+        if (!$('app-root').hidden && !$('page-money').hidden && !$('page-budget').hidden) refresh();
+      },
+      onRestore:()=>{ renderSettings(); app.refreshRestoredShifts(); },
+    });
+  }
+  function renderSettings() {
+    $("fixed").value = state.budget.fixed;
+    $("saving").value = state.budget.saving;
+    $("income").disabled = state.incomeMode !== "manual";
+    $("income").value = state.incomeMode === "manual" ? state.manualIncome : "";
+    $("manual-income").setAttribute("aria-pressed", String(state.incomeMode === "manual"));
+    $("auto-income").setAttribute("aria-pressed", String(state.incomeMode !== "manual"));
   }
   function init() {
     initChartDisclosures();
@@ -309,15 +396,22 @@ export function initBudget(app) {
       expenseDialog.open({ trigger:event.currentTarget, focus:$('expense-amount') });
     });
     window.addEventListener('daysync:logout', () => {
+      finance?.close();
+      finance = null;
+      expenseDialog?.close({force:true});
       selectedCategory=null;
       clearTimeout(view.budgetTimer);
       view.budgetRequest++;
       $('expense-donut')?.replaceChildren();
       $('expense-category-chart-list')?.replaceChildren();
       $('expense-trend-bars')?.replaceChildren();
-      if ($('expense-donut-total')) $('expense-donut-total').textContent='¥0';
+      if ($('expense-donut-total')) $('expense-donut-total').textContent='未取得';
       if ($('expense-income-forecast')) $('expense-income-forecast').textContent='未設定';
-      if ($('expense-income-spent')) $('expense-income-spent').textContent='¥0';
+      if ($('expense-income-spent')) $('expense-income-spent').textContent='未取得';
+      $('expense-list')?.replaceChildren();
+      $('expense-calendar')?.replaceChildren();
+      for (const id of ['expense-month-total','expense-day-total','remaining','daily']) $(id).textContent = '—';
+      $('expense-write-error').textContent = '';
     });
     $("expense-previous").addEventListener("click", () => {
       view.budgetMonth = changeMonth(view.budgetMonth, -1);
@@ -332,12 +426,7 @@ export function initBudget(app) {
     $("expense-form").addEventListener("submit", submitExpense);
     $("cancel-expense-edit").addEventListener("click", () => expenseDialog.close());
     $("budget-form").addEventListener("submit", (event) => event.preventDefault());
-    $("fixed").value = state.budget.fixed;
-    $("saving").value = state.budget.saving;
-    $("income").disabled = state.incomeMode !== "manual";
-    $("income").value = state.incomeMode === "manual" ? state.manualIncome : "";
-    $("manual-income").setAttribute("aria-pressed", String(state.incomeMode === "manual"));
-    $("auto-income").setAttribute("aria-pressed", String(state.incomeMode !== "manual"));
+    renderSettings();
     $("auto-income").addEventListener("click", () => {
       state.incomeMode = "auto";
       $("income").disabled = true;
@@ -363,5 +452,5 @@ export function initBudget(app) {
     });
     renderCalendar(); renderDay();
   }
-  return { init, refresh, renderCalendar, renderDay, schedule, calculate };
+  return { init, open, startSession, refresh, renderCalendar, renderDay, schedule, calculate };
 }
