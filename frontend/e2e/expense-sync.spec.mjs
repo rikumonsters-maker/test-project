@@ -29,6 +29,15 @@ async function signIn(context, email, register = false) {
   return (await response.json()).user;
 }
 
+async function logout(page) {
+  await page.locator('#account-open').click();
+  const result = page.waitForResponse(response=>new URL(response.url()).pathname==='/api/auth/logout');
+  await page.locator('#logout-button').click();
+  expect((await result).status()).toBe(200);
+  await expect(page.locator('#auth-shell')).toBeVisible();
+  await expect(page.locator('#expense-list')).toBeEmpty();
+}
+
 async function openBudget(context, {legacyFrontend=false} = {}) {
   const page = await context.newPage();
   if (legacyFrontend) {
@@ -166,6 +175,12 @@ test('same account in two isolated storage areas safely migrates 4,930 yen and c
     await expect(total(b)).toContainText('4,930');
     await expect(b.getByRole('button',{name:'独立した同額の明細を編集',exact:true})).toHaveCount(0);
     await expect(state(b)).toHaveText('競合あり');
+    await logout(b);
+    await b.close();
+    await signIn(safari,email);
+    const again = await openBudget(safari);
+    await expect(total(again)).toHaveText('¥4,930');
+    await expect(conflicts(again)).toContainText('6,100');
   } finally {
     await pwa.close();
     await safari.close();
@@ -224,13 +239,7 @@ test('lost import response resumes with the same operation ID and errors preserv
     });
     expect((await old.json()).outcomes[0]).toMatchObject({outcome:'conflict',record:{deleted:true}});
 
-    await a.locator('#account-open').click();
-    const logoutResult = a.waitForResponse(response=>new URL(response.url()).pathname==='/api/auth/logout');
-    await a.locator('#logout-button').click();
-    const logout = await logoutResult;
-    expect(logout.status()).toBe(200);
-    await expect(a.locator('#auth-shell')).toBeVisible();
-    await expect(a.locator('#expense-list')).toBeEmpty();
+    await logout(a);
     await signIn(pwa,crypto.randomUUID()+'@example.invalid',true);
     await a.close();
     const different = await openBudget(pwa);
@@ -370,6 +379,13 @@ test('an interrupted first pull marks a partial total and withholds budget balan
     const email = crypto.randomUUID()+'@example.invalid';
     const user = await signIn(source,email,true);
     await signIn(target,email);
+    await target.addInitScript(({origin,owner})=>{
+      if (location.origin!==origin) return;
+      const key = 'daysync-user-'+owner;
+      if (localStorage.getItem(key)===null) localStorage.setItem(key,JSON.stringify({
+        incomeMode:'manual',manualIncome:'10000',budget:{fixed:'0',saving:'0'},
+      }));
+    },{origin:app,owner:user.id});
     const activation = await source.request.post(worker+'/api/expenses/activate',{headers:{Origin:app},data:{ownerId:user.id,confirmed:true}});
     expect(activation.status()).toBe(200);
     const operation = (id,amount)=>({id,operationId:id,action:'create',version:0,value:{...legacy,date,amount}});
@@ -389,6 +405,7 @@ test('an interrupted first pull marks a partial total and withholds budget balan
     await refresh(page);
     await expect(total(page)).toHaveText('¥5,330');
     await expect(state(page)).toHaveText('同期済み');
+    await expect(page.locator('#remaining')).toContainText('4,670');
   } finally { await source.close(); await target.close(); }
 });
 
