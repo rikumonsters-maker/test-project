@@ -1,5 +1,6 @@
 import { handleSharedRequest } from './shared';
 import { handlePersonalEvents } from './personal-events';
+import { handleExpenses } from './expenses';
 import { getSessionUser, handleAuthRequest } from './auth';
 import { handleProfileRequest } from './profile';
 import { drainPushQueue, handlePushRequest } from './push';
@@ -83,9 +84,15 @@ export default {
 		}
 
 		const { pathname } = new URL(request.url);
+		const expenseRequest = pathname.startsWith('/api/expenses/');
 		if (pathname.startsWith('/api/auth/')) return withCors(await handleAuthRequest(request, env, pathname), origin);
 		const user = await getSessionUser(request, env.DB);
-		if (!user) return withCors(jsonResponse({ error:'ログインが必要です' }, 401), origin);
+		if (!user) {
+			const response = jsonResponse({ error:'ログインが必要です' }, 401);
+			if (expenseRequest) response.headers.set('Cache-Control', 'no-store');
+			return withCors(response, origin);
+		}
+		if (expenseRequest) return withCors(await handleExpenses(request, env.DB, pathname, user), origin);
 		if (groupAccessPaused(env) &&
 			(pathname.startsWith('/api/groups/') || pathname.startsWith('/api/shared/') || pathname.startsWith('/api/reminders/shared/'))) {
 			return withCors(jsonResponse({ error:'グループ機能は安全確認のため一時停止中です。しばらくしてからお試しください。' }, 503), origin);

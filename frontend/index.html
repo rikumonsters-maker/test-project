@@ -615,8 +615,20 @@
         <div class="metrics" aria-label="今月の家計簿集計">
           <article class="metric"><div class="metric-label">今月あと使える金額</div><p class="metric-value"><span id="remaining">—</span><small>円</small></p></article>
           <article class="metric"><div class="metric-label">1日平均使用可能額</div><p class="metric-value"><span id="daily">—</span><small>円</small></p></article>
-          <article class="metric"><div class="metric-label" id="expense-month-total-label">今月の支出合計</div><p class="metric-value"><span id="expense-month-total">¥0</span></p></article>
+          <article class="metric"><div class="metric-label" id="expense-month-total-label">今月の支出合計</div><p class="metric-value"><span id="expense-month-total">未取得</span></p></article>
         </div>
+        <details class="card" id="expense-sync-panel">
+          <summary>家計簿の同期 <span id="expense-sync-state" role="status">未取得</span> <small>（この端末）</small></summary>
+          <p id="expense-sync-help"></p>
+          <div class="actions">
+            <button class="action-button" id="expense-sync-start" type="button">クラウド同期を開始</button>
+            <button class="action-button" id="expense-sync-retry" type="button">今すぐ同期</button>
+          </div>
+          <p id="expense-sync-message" role="status"></p>
+          <p id="expense-import-result" role="status" hidden></p>
+          <ul id="expense-conflicts" hidden></ul>
+        </details>
+        <p id="expense-write-error" role="alert"></p>
         <div class="layout-two">
           <article class="card calendar-card">
             <div class="month-bar">
@@ -639,7 +651,7 @@
                 <button class="action-button primary entry-add-button add-action-button" id="open-expense-dialog" type="button" aria-haspopup="dialog" aria-controls="expense-dialog">＋ 支出を追加</button>
               </div>
               <ul class="expense-list" id="expense-list"></ul>
-              <div class="daily-total"><span>本日の合計</span><strong id="expense-day-total">¥0</strong></div>
+              <div class="daily-total"><span>本日の合計</span><strong id="expense-day-total">未取得</strong></div>
             </article>
 
           </div>
@@ -673,7 +685,7 @@
               <h4 id="expense-donut-title">カテゴリ別支出</h4>
               <div class="expense-donut-wrap">
                 <svg id="expense-donut" viewBox="0 0 128 128" role="img" aria-label="カテゴリ別支出"></svg>
-                <div class="expense-donut-center"><small>支出合計</small><strong id="expense-donut-total">¥0</strong></div>
+                <div class="expense-donut-center"><small>支出合計</small><strong id="expense-donut-total">未取得</strong></div>
               </div>
               <p id="expense-chart-empty" class="chart-note">この月の支出記録はありません。</p>
             </section>
@@ -702,7 +714,7 @@
               </section>
               <section class="expense-chart-section" aria-labelledby="expense-income-title">
                 <h4 id="expense-income-title">収入見込みと支出</h4>
-                <div class="chart-comparison-values"><span>収入見込み <strong id="expense-income-forecast">未設定</strong></span><span>記録済み支出 <strong id="expense-income-spent">¥0</strong></span></div>
+                <div class="chart-comparison-values"><span>収入見込み <strong id="expense-income-forecast">未設定</strong></span><span>記録済み支出 <strong id="expense-income-spent">未取得</strong></span></div>
                 <div id="expense-income-comparison" class="chart-comparison" aria-hidden="true" hidden><span id="expense-income-bar" class="chart-income-bar"></span><span id="expense-spent-bar" class="chart-spent-bar"></span></div>
                 <p id="expense-income-note" class="chart-note">収入見込みは未設定です。</p>
               </section>
@@ -926,6 +938,23 @@
             <label class="personal-backup-help" id="personal-backup-archive-option" hidden><input id="personal-backup-import-archive" type="checkbox"> バックアップ内の「切替前の旧予定」を復元する</label>
             <p class="personal-backup-help" id="personal-backup-help" hidden>バックアップを選んだ後、復元内容を確認してから追加します。元データは削除されません。個人予定の詳細はグループに公開されず、時間帯と「予定あり」のみ表示されます。</p>
             <p id="personal-backup-import-status" class="status" role="status" aria-live="polite" hidden></p>
+            <h4>家計簿・シフト・予算・時給</h4>
+            <p class="card-description">端末に保存した金銭データを書き出せます。復元する場合は事前に追加件数を確認できます。</p>
+            <div class="actions">
+              <button class="action-button" id="finance-backup-export" type="button">家計簿のバックアップを保存</button>
+              <button class="action-button" id="finance-backup-original" type="button">移行元の端末データを保存</button>
+              <button class="action-button" id="finance-backup-import" type="button">家計簿バックアップを選ぶ</button>
+              <button class="action-button" id="finance-backup-confirm" type="button" hidden>確認した内容を端末へ追加</button>
+              <input id="finance-backup-file" type="file" accept="application/json,.json" hidden>
+            </div>
+            <div class="actions">
+              <button class="action-button" id="finance-recovery-export" type="button">復旧用バックアップを保存</button>
+              <button class="action-button" id="finance-recovery-import" type="button">復旧用ファイルを選ぶ</button>
+              <button class="action-button" id="finance-recovery-confirm" type="button" hidden>復旧候補を端末に保管</button>
+              <button class="action-button" id="finance-recovery-original" type="button" hidden>復旧用ファイル内の端末原本を保存</button>
+              <input id="finance-recovery-file" type="file" accept="application/json,.json" hidden>
+            </div>
+            <p id="finance-backup-status" role="status"></p>
           </article>
 
           <article class="card settings-card" id="settings-display-card" aria-labelledby="settings-display-title">
