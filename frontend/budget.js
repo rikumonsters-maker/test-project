@@ -13,11 +13,14 @@ export function initBudget(app) {
   let expenseDialog = null;
   let finance = null;
   let editingVersion = 0;
+  let editingExpense = null;
   const expenseMap = () => finance?.sync.visibleExpenses() ?? state.expenses;
   const entriesForDate = (expenses,date) => Array.isArray(expenses[date]) ? expenses[date] : [];
   const monthKey = month => `${month.getFullYear()}-${String(month.getMonth()+1).padStart(2,'0')}`;
   const allowZero = key => !finance || finance.sync.canShowZero(key);
-  const amountText = (value,key) => value || allowZero(key) ? formatMoney(value) : '未取得';
+  const completeView = () => !finance || finance.sync.hasCompleteView();
+  const amountText = (value,key) => value ? `${formatMoney(value)}${completeView() ? '' : '（一部）'}`
+    : allowZero(key) ? formatMoney(0) : '未取得';
 
   function setDisclosureExpanded(toggleId, contentId, preferenceKey, label, expanded, persist = false) {
     const toggle = $(toggleId);
@@ -57,7 +60,7 @@ export function initBudget(app) {
     const expenses = expenseMap();
     const { amounts, total, count } = expenseBreakdown(expenses, view.budgetMonth);
     const month = monthKey(view.budgetMonth);
-    const known = total > 0 || allowZero(month);
+    const known = completeView() && (total > 0 || allowZero(month));
     const donut = $('expense-donut');
     donut.replaceChildren();
     donut.setAttribute('aria-label', `${view.budgetMonth.getMonth()+1}月の記録済み支出 ${amountText(total,month)}`);
@@ -101,7 +104,7 @@ export function initBudget(app) {
       const label = document.createElement('span'); label.className='chart-month-label'; label.textContent=`${entry.month.getFullYear()}年${entry.month.getMonth()+1}月`;
       const bar = document.createElement('span'); bar.className='chart-month-bar';
       const fill = document.createElement('span'); fill.className='chart-month-fill'; fill.style.width=`${entry.total/max*100}%`; bar.append(fill);
-      const value = document.createElement('strong'); value.textContent=entry.count ? formatMoney(entry.total)
+      const value = document.createElement('strong'); value.textContent=entry.count ? amountText(entry.total,monthKey(entry.month))
         : allowZero(monthKey(entry.month)) ? '記録なし' : '未取得';
       item.append(label,bar,value); bars.append(item);
     }
@@ -196,6 +199,7 @@ export function initBudget(app) {
   function editExpense(expense, trigger) {
     view.editingExpenseId = expense.id;
     editingVersion = expense.version ?? 0;
+    editingExpense = JSON.stringify(expense);
     $("expense-amount").value = expense.amount;
     $("expense-category").value = expense.category;
     $("expense-note").value = expense.note || "";
@@ -208,6 +212,7 @@ export function initBudget(app) {
   function resetExpenseForm() {
     view.editingExpenseId = null;
     editingVersion = 0;
+    editingExpense = null;
     $("expense-form").reset();
     $("expense-category").value = app.CATEGORIES[0];
     $("save-expense").textContent = "支出を追加";
@@ -250,12 +255,13 @@ export function initBudget(app) {
       error.hidden = false;
       return;
     }
-    const previous = Array.isArray(state.expenses[view.expenseDate]) ? [...state.expenses[view.expenseDate]] : null;
-    const expenses = previous ? [...previous] : [];
+    const previous = state.expenses;
+    const savedDay = entriesForDate(previous,date);
+    const expenses = [...savedDay];
     if (view.editingExpenseId) {
       const index = expenses.findIndex((expense) => expense.id === view.editingExpenseId);
-      if (index < 0) {
-        error.textContent = "編集する支出が見つかりません。一覧を更新してください。";
+      if (index < 0 || JSON.stringify(expenses[index])!==editingExpense) {
+        error.textContent = "編集する支出が変更されました。一覧から開き直してください。";
         error.hidden = false;
         return;
       }
@@ -263,19 +269,19 @@ export function initBudget(app) {
     } else {
       expenses.push({ id, amount, category, note });
     }
-    state.expenses[view.expenseDate] = expenses;
+    state.expenses = {...previous,[date]:expenses};
     try {
-      app.saveState();
-    } catch {
-      if (previous) state.expenses[view.expenseDate] = previous;
-      else delete state.expenses[view.expenseDate];
-      error.textContent = "支出を保存できませんでした。入力内容は保持されています。";
+      app.saveState({writeExpenses:true,expectedExpenses:previous});
+    } catch (cause) {
+      state.expenses = previous;
+      error.textContent = `支出を保存できませんでした。入力内容は保持されています。${cause.name==='Error' ? ' '+cause.message : ''}`;
       error.hidden = false;
       return;
     }
     resetExpenseForm(); renderCalendar(); renderDay(); renderCharts(); schedule(); expenseDialog?.close({ force:true });
   }
-  async function deleteExpense({id,version}) {
+  async function deleteExpense(expense) {
+    const {id,version} = expense;
     const session = finance;
     if (finance && (version || finance.sync.isKnownId(id))) {
       try { await finance.sync.write(id,null,version || 0); }
@@ -286,14 +292,20 @@ export function initBudget(app) {
       $('expense-write-error').textContent = '取り込みが終わってから端末の明細を変更してください。';
       return;
     }
-    const previous = state.expenses[view.expenseDate];
-    const remaining = (state.expenses[view.expenseDate] || []).filter((expense) => expense.id !== id);
+    const previous = state.expenses;
+    const rows = entriesForDate(previous,view.expenseDate);
+    if (!rows.some(row=>row.id===id && JSON.stringify(row)===JSON.stringify(expense))) {
+      $('expense-write-error').textContent = '支出が変更されました。一覧から確認してください。';
+      return;
+    }
+    const remaining = rows.filter(row=>row.id!==id);
+    state.expenses = {...previous};
     if (remaining.length) state.expenses[view.expenseDate] = remaining;
     else delete state.expenses[view.expenseDate];
     if (view.editingExpenseId === id) resetExpenseForm();
-    try { app.saveState(); }
+    try { app.saveState({writeExpenses:true,expectedExpenses:previous}); }
     catch {
-      state.expenses[view.expenseDate] = previous;
+      state.expenses = previous;
       $('expense-write-error').textContent = '支出を削除できませんでした。元の明細を保持しています。';
       return;
     }
@@ -309,10 +321,10 @@ export function initBudget(app) {
     const month = monthKey(view.budgetMonth);
     $("expense-month-total-label").textContent = `${view.budgetMonth.getMonth() + 1}月の支出合計`;
     $("expense-month-total").textContent = amountText(spent,month);
-    if (!spent && !allowZero(month)) {
+    if (!completeView() || (!spent && !allowZero(month))) {
       $("remaining").textContent = "—";
       $("daily").textContent = "—";
-      status($("budget-status"), "", "i", "支出は未取得です", "同期の状態を確認してください。");
+      status($("budget-status"), "", "i", "支出の集計を確認中です", "同期が完了するまで予算残額は確定しません。");
       return;
     }
     if (!budgetReady()) {

@@ -29,6 +29,24 @@ export function createExpenseStore(ownerId, indexedDb = globalThis.indexedDB) {
     });
   }
 
+  async function readRecovery() {
+    const db = await database();
+    return new Promise((resolve,reject)=>{
+      const tx = db.transaction(['accounts','archives'],'readonly');
+      const account = tx.objectStore('accounts').get(ownerId);
+      const archives = [];
+      const cursor = tx.objectStore('archives').openCursor(IDBKeyRange.bound([ownerId],[ownerId,[]]));
+      cursor.onsuccess = ()=>{
+        const item = cursor.result;
+        if (!item) return;
+        archives.push({id:item.key[1],value:item.value});
+        item.continue();
+      };
+      tx.oncomplete = ()=>resolve({account:account.result,archives});
+      tx.onabort = ()=>reject(tx.error || new Error('復旧用データを読み取れませんでした。'));
+    });
+  }
+
   async function change(transform, archive) {
     const db = await database();
     return new Promise((resolve,reject) => {
@@ -40,7 +58,18 @@ export function createExpenseStore(ownerId, indexedDb = globalThis.indexedDB) {
         try {
           value = transform(request.result);
           account.put(value,ownerId);
-          if (archive) tx.objectStore('archives').add(archive.value,[ownerId,archive.id]);
+          for (const item of archive ? [archive].flat() : []) {
+            const archives = tx.objectStore('archives');
+            const key = [ownerId,item.id];
+            const prior = archives.get(key);
+            prior.onsuccess = ()=>{
+              if (prior.result === undefined) archives.add(item.value,key);
+              else if (JSON.stringify(prior.result) !== JSON.stringify(item.value)) {
+                error = new Error('同じ復旧IDの内容が異なります。既存の記録を保持しました。');
+                tx.abort();
+              }
+            };
+          }
         } catch (cause) { error = cause; tx.abort(); }
       };
       tx.oncomplete = () => resolve(value);
@@ -48,5 +77,5 @@ export function createExpenseStore(ownerId, indexedDb = globalThis.indexedDB) {
     });
   }
 
-  return {read,change};
+  return {read,readRecovery,change};
 }

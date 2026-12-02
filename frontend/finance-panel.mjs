@@ -1,7 +1,8 @@
 import { createExpenseStore } from './expense-store.mjs';
 import { createExpenseSync } from './expense-sync.mjs';
-import { expenseSummary, makeFinanceBackup, MAX_BACKUP_BYTES, readFinanceBackup, restorePlan } from './finance-backup.mjs';
+import { expenseSummary, makeFinanceBackup, MAX_BACKUP_BYTES, readFinanceBackup, restorePlan, sameExpense } from './finance-backup.mjs';
 import { userStorageKey } from './storage.mjs';
+import { makeExpenseRecovery, readExpenseRecovery, recoveryCandidates, MAX_RECOVERY_BYTES } from './expense-recovery.mjs';
 
 const yen = new Intl.NumberFormat('ja-JP',{style:'currency',currency:'JPY'});
 const summaryText = summary => [
@@ -9,9 +10,9 @@ const summaryText = summary => [
   ...summary.months.map(({month,total})=>`${month} ${yen.format(BigInt(total))}`),
 ].join(' ／ ');
 
-function download(backup, name) {
+function download(backup, name, limit = MAX_BACKUP_BYTES) {
   const file = new Blob([JSON.stringify(backup,null,2)],{type:'application/json'});
-  if (file.size > MAX_BACKUP_BYTES) throw new Error('5MBを超えるため書き出せません。端末のデータは保持されています。');
+  if (file.size > limit) throw new Error('書き出し上限を超えています。端末のデータは保持されています。');
   const url = URL.createObjectURL(file);
   const link = document.createElement('a');
   link.href = url;
@@ -27,6 +28,8 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
   const sync = createExpenseSync({ownerId,store,requestJson,makeId,onOwnerChanged,
     getLegacy:()=>state.expenses,onChange:refreshExpenses=>{ render(); if (refreshExpenses) onChange(); }});
   let restoreInput = null;
+  let restorePreview = null;
+  let recoveryInput = null;
   let restoreOwnerId = null;
   let busy = false;
   let closed = false;
@@ -45,13 +48,40 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
     listeners.push(()=>target.removeEventListener(event,handler));
   }
 
+  function describe(row) {
+    return row ? `${row.date}、${yen.format(row.amount)}、${row.category}${row.note ? '、'+row.note : ''}` : '明細なし';
+  }
+
+  function compare(item) {
+    const local = item.local.value ? describe(item.local.value) : '削除する操作';
+    const cloud = item.cloud?.deleted ? `削除済み（版 ${item.cloud.version}）`
+      : item.cloud ? `${describe(item.cloud)}（版 ${item.cloud.version}）` : '明細なし';
+    return [`クラウド　${cloud}`,`端末　${local}`];
+  }
+
+  async function decide(key, choice, label) {
+    if (busy) return;
+    busy = true;
+    try {
+      guard();
+      const latest = await sync.inspectConflict(key);
+      guard();
+      const [cloud,local] = compare(latest);
+      if (!window.confirm([`「${label}」を実行しますか？`,cloud,local,
+        '確認後にクラウドの内容が変わった場合、上書きせず保留します。'].join('\n'))) return;
+      await sync.resolveConflict(latest,choice);
+      syncNote('選択した対応を端末に保存しました。');
+    } catch (error) { syncNote(error.message); }
+    finally { busy = false; }
+  }
+
   function render() {
     if (closed) return;
     const current = sync.status();
     $('expense-sync-state').textContent = current.status;
     $('expense-sync-help').textContent = current.failure ||
       (current.waitingMigration ? `取り込みの送信 ${current.migrationProgress.sent}/${current.migrationProgress.total}件。続きは「取り込みを再開」から送信できます。` :
-        current.active ? '支出明細をこのアカウントの端末間で同期します。' : '現在は端末に保存しています。');
+        current.active ? '同期状態はこの端末のものです。別端末の未移行データは、その端末から取り込んでください。' : '現在は端末に保存しています。');
     $('expense-sync-start').hidden = current.waitingMigration || current.unavailable;
     $('expense-sync-start').textContent = current.active ? 'この端末の明細を取り込む' : 'クラウド同期を開始';
     $('expense-sync-retry').textContent = current.waitingMigration ? '取り込みを再開' : '今すぐ同期';
@@ -62,31 +92,47 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
     $('expense-import-result').textContent = resultText;
     $('expense-import-result').hidden = !report;
     const list = $('expense-conflicts');
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.decision : null;
     list.replaceChildren();
-    const conflictIds = new Set();
-    for (const op of [...current.conflicts].reverse()) {
-      if (conflictIds.has(op.id)) continue;
-      conflictIds.add(op.id);
+    for (const entry of current.conflicts) {
       const item = document.createElement('li');
-      item.textContent = op.value ? `${op.value.date}・${yen.format(op.value.amount)}の変更を保留しました。` : '削除操作を保留しました。';
-      const keep = document.createElement('button');
-      keep.type = 'button';
-      keep.className = 'action-button';
-      keep.textContent = 'クラウドの内容を使う';
-      keep.addEventListener('click',()=>{
-        if (window.confirm('保留中の変更を送信せず、クラウドの内容を表示しますか？')) {
-          void sync.keepCloud(op.id).catch(error=>syncNote(error.message));
-        }
-      });
-      item.append(' ',keep);
-      list.append(item);
-    }
-    for (const entry of report?.held || []) {
-      const item = document.createElement('li');
-      item.textContent = `${entry.source.date}・${yen.format(entry.source.amount)}の取り込みを保留しました。端末の原本は保持されています。`;
+      const title = document.createElement('strong');
+      title.textContent = entry.source==='edit' ? '編集・削除の競合'
+        : entry.source==='import' ? '取り込みの保留' : '復旧・保留中の明細';
+      item.append(title);
+      for (const value of compare(entry)) {
+        const line = document.createElement('p');
+        line.textContent = value;
+        item.append(line);
+      }
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const choices = [['cloud','クラウドの内容を使う']];
+      if (entry.canApply) {
+        choices.push(['local','最新を確認して端末の内容を反映']);
+      }
+      if (entry.local.value && (!entry.cloud || entry.cloud.deleted || !sameExpense(entry.cloud,entry.local.value))) {
+        choices.push(['copy','別明細として保存']);
+      }
+      choices.push(['later','判断を保留']);
+      for (const [key,label] of choices) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'action-button';
+        button.textContent = label;
+        button.dataset.decision = entry.key+':'+key;
+        button.addEventListener('click',()=>key==='later' ? syncNote('判断を保留しました。元の内容は保持しています。')
+          : void decide(entry.key,key,label));
+        actions.append(button);
+      }
+      item.append(actions);
       list.append(item);
     }
     list.hidden = !list.childElementCount;
+    if (focused) {
+      const target = [...list.querySelectorAll('button')].find(button=>button.dataset.decision===focused);
+      (target || $('expense-sync-retry')).focus({preventScroll:true});
+    }
   }
 
   listen($('expense-sync-retry'),'click',()=>void sync.sync({force:true}));
@@ -99,6 +145,10 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
       await sync.load();
       guard();
       const rows = sync.legacyCandidates();
+      if (sync.isActive() && rows.length===0) {
+        syncNote('新しく取り込む明細はありません。保留中の明細は下の一覧で確認できます。');
+        return;
+      }
       const summary = expenseSummary(rows);
       const backup = makeFinanceBackup(ownerId,state);
       const text = [
@@ -132,6 +182,59 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
     } catch (error) { note(error.message); }
   });
   listen($('finance-backup-import'),'click',()=>$('finance-backup-file').click());
+  listen($('finance-recovery-export'),'click',async ()=>{
+    try {
+      guard();
+      const original = makeFinanceBackup(ownerId,state);
+      const stored = await store.readRecovery();
+      guard();
+      download(makeExpenseRecovery(ownerId,makeId(),original,stored),'daysync-finance-recovery.json',MAX_RECOVERY_BYTES);
+      note('原本・同期履歴・保留中の操作を復旧用ファイルに書き出しました。');
+    } catch (error) { note(error.message); }
+  });
+  listen($('finance-recovery-import'),'click',()=>$('finance-recovery-file').click());
+  listen($('finance-recovery-file'),'change',async event=>{
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || busy) return;
+    busy = true;
+    recoveryInput = null;
+    $('finance-recovery-confirm').hidden = true;
+    $('finance-recovery-original').hidden = true;
+    try {
+      guard();
+      if (file.size>MAX_RECOVERY_BYTES) throw new Error('復旧用ファイルは32MB以下にしてください。');
+      const backup = readExpenseRecovery(await file.text(),ownerId);
+      // Offline files can be inspected and archived; an existing ID requires verified live history.
+      const current = await sync.refreshForReview().catch(()=>null);
+      const candidates = await recoveryCandidates(backup,current);
+      guard();
+      recoveryInput = {backup,candidates};
+      $('finance-recovery-confirm').hidden = false;
+      $('finance-recovery-original').hidden = false;
+      note(`端末原本 ${summaryText(expenseSummary(backup.original.data.expenses))} ／ クラウド記録 ${backup.records.length}件 ／ 復旧候補 ${candidates.length}件。確認すると復旧候補をこの端末に保管します。`);
+    } catch (error) { note(error.message); }
+    finally { busy = false; }
+  });
+  listen($('finance-recovery-original'),'click',()=>{
+    try {
+      guard();
+      if (recoveryInput) download(recoveryInput.backup.original,'daysync-finances-device.json');
+    } catch (error) { note(error.message); }
+  });
+  listen($('finance-recovery-confirm'),'click',async ()=>{
+    if (busy || !recoveryInput) return;
+    busy = true;
+    try {
+      guard();
+      if (!window.confirm('この端末に復旧候補を保管します。クラウドへの反映は、家計簿で最新の明細と比較して1件ずつ確認してください。続けますか？')) return;
+      await sync.stageRecovery(recoveryInput.backup,recoveryInput.candidates);
+      guard();
+      $('finance-recovery-confirm').hidden = true;
+      note('復旧候補を端末に保管しました。家計簿の同期欄で内容を確認できます。');
+    } catch (error) { note(error.message); }
+    finally { busy = false; }
+  });
   listen($('finance-backup-file'),'change',async event=>{
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -145,10 +248,11 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
       const text = await file.text();
       guard();
       const input = readFinanceBackup(text,ownerId);
-      await sync.load();
+      await sync.refreshForReview();
       guard();
       const impact = restorePlan(state,input,sync.knownRecords());
       restoreInput = input;
+      restorePreview = JSON.stringify(impact);
       restoreOwnerId = ownerId;
       note(`${summaryText(expenseSummary(input.expenses))} ／ シフト ${Object.keys(input.shifts).length}件。追加予定は支出 ${impact.addedExpenses}件、シフト ${impact.addedShifts}件、設定 ${impact.filledSettings}項目。重複 ${impact.duplicate}件、相違 ${impact.conflicts}件は保持します。`);
       $('finance-backup-confirm').hidden = false;
@@ -159,6 +263,8 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
     if (busy || !restoreInput || restoreOwnerId !== ownerId) return;
     busy = true;
     try {
+      guard();
+      await sync.refreshForReview();
       guard();
       const stored = localStorage.getItem(storageKey);
       const original = makeFinanceBackup(ownerId,state);
@@ -172,7 +278,10 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
         }
       }
       const impact = restorePlan(state,restoreInput,sync.knownRecords());
+      if (JSON.stringify(impact) !== restorePreview) throw new Error('復元対象が変わりました。ファイルを選び直してください。');
       if (!window.confirm(`端末へ支出${impact.addedExpenses}件、シフト${impact.addedShifts}件、未設定の設定${impact.filledSettings}項目を追加します。既存の記録は上書きしません。よろしいですか？`)) return;
+      await sync.refreshForReview();
+      guard();
       await store.change(saved=>saved || {cursor:0,complete:false,active:false,records:{},pending:[],reviewed:{},migration:null},
         {id:makeId(),value:original});
       guard();
@@ -184,7 +293,7 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
       if (JSON.stringify(latest) !== JSON.stringify(impact)) throw new Error('同期結果が変わりました。ファイルを選び直してください。');
       const previous = {...state};
       Object.assign(state,latest.patch);
-      try { app.saveState(); } catch (error) { Object.assign(state,previous); throw error; }
+      try { app.saveState({writeExpenses:true,expectedExpenses:previous.expenses}); } catch (error) { Object.assign(state,previous); throw error; }
       restoreInput = null;
       $('finance-backup-confirm').hidden = true;
       onRestore();
@@ -204,9 +313,12 @@ export function initFinancePanel(app, ownerId, {onChange,onRestore,onOwnerChange
     close:()=>{
       closed = true;
       restoreInput = null;
+      recoveryInput = null;
       sync.close();
       for (const remove of listeners) remove();
       $('finance-backup-confirm').hidden = true;
+      $('finance-recovery-confirm').hidden = true;
+      $('finance-recovery-original').hidden = true;
       $('finance-backup-status').textContent = '';
       $('expense-import-result').textContent = '';
       $('expense-conflicts').replaceChildren();

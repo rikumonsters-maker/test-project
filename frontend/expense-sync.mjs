@@ -1,16 +1,43 @@
 import { expenseRows, expenseSummary, expenseValue, MAX_CLOUD_AMOUNT, sameExpense } from './finance-backup.mjs';
 
 const empty = () => ({cursor:0, complete:false, active:false, records:{}, pending:[], reviewed:{}, migration:null});
-const idPattern = /^[A-Za-z0-9_.:-]{1,80}$/;
+export const idPattern = /^[A-Za-z0-9_.:-]{1,80}$/;
 const owns = (object,id) => Object.hasOwn(object,id) ? object[id] : undefined;
-const signature = row => JSON.stringify(expenseValue(row));
+const signature = ({date,amount,category,note}) => JSON.stringify({date,amount,category,note});
 
-function validateRecord(row) {
+export function validateExpenseRecord(row) {
   if (!row || typeof row.id !== 'string' || !idPattern.test(row.id) ||
       !Number.isSafeInteger(row.version) || row.version < 1 || typeof row.deleted !== 'boolean') {
     throw new Error('同期応答の形式を確認できません。');
   }
   return {id:row.id,...expenseValue(row,MAX_CLOUD_AMOUNT),version:row.version,deleted:row.deleted};
+}
+
+function conflictsFor(data) {
+  const choices = new Map();
+  function include(op, source) {
+    const key = source + ':' + op.id;
+    const current = choices.get(key);
+    if (current) current.operations.push(op);
+    else choices.set(key,{key,id:op.id,source,operations:[op]});
+  }
+  for (const op of data.pending) if (op.conflict) include(op,'edit');
+  const imports = new Map((data.migration?.operations || []).map(op=>[op.id,op]));
+  for (const item of data.migration?.report?.held || []) {
+    const op = imports.get(item.id);
+    if (op) include(op,'import');
+  }
+  for (const op of data.recovery || []) include(op,'recovery');
+  return [...choices.values()].map(item=>{
+    const local = item.operations.at(-1);
+    const cloud = owns(data.records,item.id) || null;
+    return {...item,local,cloud,canApply:!cloud?.deleted && !local.blocked &&
+      (local.minimumCursor ?? 0)<=data.cursor && Boolean(cloud || local.version===0)};
+  });
+}
+
+function decisionToken(item) {
+  return JSON.stringify([item.operations.map(op=>op.operationId),item.cloud]);
 }
 
 function acceptRecord(records,row) {
@@ -83,7 +110,11 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
     const pendingIds = new Set(data.pending.map(op=>op.id));
     for (const [date, rows] of Object.entries(getLegacy())) {
       if (!Array.isArray(rows)) continue;
-      const remaining = rows.filter(row=>!owns(data.records,row?.id) && !pendingIds.has(row?.id));
+      const remaining = rows.filter(row=>{
+        if (owns(data.records,row?.id) || pendingIds.has(row?.id)) return false;
+        const reviewed = owns(data.reviewed,row?.id);
+        return !reviewed || reviewed!==signature({...row,date,note:row?.note ?? ''});
+      });
       if (remaining.length) result[date] = remaining;
     }
     const rowsById = new Map(Object.entries(data.records));
@@ -101,10 +132,11 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
   }
 
   function legacyCandidates() {
+    const held = new Set(conflictsFor(data).filter(item=>item.source!=='edit').map(item=>item.id));
     return expenseRows(getLegacy()).filter(row=>{
       const reviewed = owns(data.reviewed,row.id);
       const remote = owns(data.records,row.id);
-      return reviewed !== signature(row) && (remote?.deleted || !remote || !sameExpense(remote,row));
+      return !held.has(row.id) && reviewed !== signature(row) && (remote?.deleted || !remote || !sameExpense(remote,row));
     });
   }
 
@@ -114,7 +146,7 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
 
   function canShowZero(dateOrMonth) {
     // A failed or incomplete cloud read must not present an empty month as confirmed.
-    return data.complete && (data.active || (!failure && online())) && !data.pending.some(op=>!op.conflict &&
+    return data.complete && !data.partial && !data.historyBlocked && (data.active || (!failure && online())) && !data.pending.some(op=>!op.conflict &&
       (op.value?.date || owns(data.records,op.id)?.date)?.startsWith(dateOrMonth));
   }
 
@@ -122,25 +154,45 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
     for (let page = 0; page < 120; page++) {
       ensureCurrent();
       const before = (await store.read()) || empty();
-      const response = await requestJson('/api/expenses/sync?cursor='+before.cursor,{
-        method:'GET', signal:abort.signal, cache:'no-store',
-      });
+      if (before.historyBlocked) {
+        data = before;
+        throw new Error('クラウドの同期履歴の確認が必要です。端末の記録を保持し、送信を停止しています。');
+      }
+      let response;
+      try {
+        response = await requestJson('/api/expenses/sync?cursor='+before.cursor,{
+          method:'GET', signal:abort.signal, cache:'no-store',
+        });
+      } catch (error) {
+        if (error.status === 409 && error.data?.resetCursor === true) {
+          await change(saved=>({...saved,historyBlocked:true}));
+          throw new Error('クラウドの同期履歴が後退しました。端末の記録を保持し、送信を停止しています。');
+        }
+        throw error;
+      }
       checkOwner(response);
+      if ((Number.isSafeInteger(response.cursor) && response.cursor < before.cursor) ||
+          (before.active && response.active===false)) {
+        await change(saved=>({...saved,historyBlocked:true}));
+        throw new Error('クラウドの同期履歴が後退しました。');
+      }
       if (typeof response.active !== 'boolean' || typeof response.hasMore !== 'boolean' ||
           !Array.isArray(response.records) || response.records.length > 200 ||
-          !Number.isSafeInteger(response.cursor) || response.cursor < before.cursor ||
-          (response.hasMore && response.cursor === before.cursor) ||
-          (before.active && !response.active)) {
+          !Number.isSafeInteger(response.cursor) || (response.hasMore && response.cursor === before.cursor)) {
         throw new Error('同期応答の形式または履歴を確認できません。');
       }
-      const records = response.records.map(validateRecord);
+      const records = response.records.map(validateExpenseRecord);
       let written = false;
       await change(saved=>{
         if (saved.cursor !== before.cursor) return saved;
         for (const row of records) acceptRecord(saved.records,row);
         saved.active = response.active;
         saved.cursor = response.cursor;
-        if (!response.hasMore) saved.complete = true;
+        saved.partial = response.hasMore;
+        if (!response.hasMore) {
+          saved.complete = true;
+          saved.historyBlocked = false;
+        }
         written = true;
         return saved;
       });
@@ -160,7 +212,7 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
           !['applied','duplicate','conflict','operation-id-conflict'].includes(outcome.outcome)) {
         throw new Error('操作の同期結果を確認できません。');
       }
-      const row = outcome.record === null ? null : validateRecord(outcome.record);
+      const row = outcome.record === null ? null : validateExpenseRecord(outcome.record);
       if ((row && row.id !== op.id) || (!row && ['applied','duplicate'].includes(outcome.outcome))) {
         throw new Error('操作の同期結果を確認できません。');
       }
@@ -170,6 +222,8 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
 
   async function send(operations, importing) {
     ensureCurrent();
+    const saved = await store.read();
+    if (saved?.partial || saved?.historyBlocked) throw new Error('同期履歴の確認後に送信します。');
     const response = await requestJson('/api/expenses/operations',{
       signal:abort.signal,
       payload:{ownerId,importConfirmed:importing,operations:operations.map(({id,operationId,action,version,value})=>
@@ -233,7 +287,7 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
       for (const op of data.pending) if (!firstById.has(op.id)) firstById.set(op.id,op);
       const operations = [...firstById.values()].filter(op=>!op.conflict).slice(0,20);
       if (!operations.length) return;
-      const outcomes = await send(operations,false);
+      const outcomes = await send(operations,operations.some(op=>op.action==='import'));
       await change(saved=>{
         operations.forEach((op,index)=>{
           const queued = saved.pending.find(item=>item.operationId===op.operationId);
@@ -270,12 +324,12 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
         try { unreviewed = legacyCandidates().length > 0; }
         catch { unreviewed = true; }
       }
-      const conflict = data.pending.some(op=>op.conflict) || data.migration?.report?.held.length;
+      const conflict = conflictsFor(data).length > 0;
       const importing = data.migration && !data.migration.report;
       update(conflict ? '競合あり' : data.pending.length || unreviewed || importing ? '未送信' : data.active ? '同期済み' : '端末保存',true);
     } catch (error) {
       if (closed) return;
-      failure = error.status === 404
+      failure = data.historyBlocked ? 'クラウドの同期履歴が後退しました。復旧用バックアップを保存してください。送信は停止しています。' : error.status === 404
         ? 'クラウド同期はまだ利用できません。端末内のデータを保持しています。'
         : '同期を完了できませんでした。端末内のデータと未送信の変更を保持しています。';
       if (error.status === 404 && !activeOrRequested()) unavailable = true;
@@ -307,6 +361,8 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
     if (new Set(operations.map(op=>op.id)).size !== operations.length) throw new Error('支出IDが重複しています。');
     return load().then(()=>change(saved=>{
       if (saved.migration && !saved.migration.report) throw new Error('進行中の取り込みを再開してください。');
+      const held = new Set(saved.migration?.report?.held.map(entry=>entry.id));
+      saved.recovery = [...(saved.recovery || []),...(saved.migration?.operations || []).filter(op=>held.has(op.id))];
       saved.migration = {id:jobId,operations,next:0,outcomes:[],report:null};
       return saved;
     },{id:jobId,value:originalBackup})).then(()=>{
@@ -334,28 +390,99 @@ export function createExpenseSync({ownerId,store,requestJson,getLegacy,makeId,on
     schedule();
   }
 
-  async function keepCloud(id) {
+  async function inspectConflict(key) {
+    await load();
+    await pull(); // A review only fetches. Pending writes wait for the normal sync path.
+    const item = conflictsFor(data).find(entry=>entry.key===key);
+    if (!item) throw new Error('競合は別の画面で処理されました。');
+    return {...item,token:decisionToken(item)};
+  }
+
+  async function refreshForReview() {
+    await load();
+    await pull();
+    return {cursor:data.cursor,records:Object.values(data.records)};
+  }
+
+  async function stageRecovery(backup, candidates) {
+    await load();
+    const {archives,...snapshot} = backup;
     await change(saved=>{
-      const held = saved.pending.filter(op=>op.id===id && op.conflict);
-      if (!held.length) return saved;
-      // Keep superseded local intentions available in the same durable store.
-      saved.reviewedConflicts = [...(saved.reviewedConflicts || []),...held];
-      saved.pending = saved.pending.filter(op=>op.id!==id || !op.conflict);
+      const known = new Set([...(saved.reviewedConflicts || []),...saved.pending,...(saved.recovery || []),
+        ...(saved.migration?.operations || []),...backup.resolved].map(op=>op.operationId));
+      const additions = candidates.filter(op=>!known.has(op.operationId));
+      saved.recovery = [...(saved.recovery || []),...additions];
+      const archived = new Set((saved.reviewedConflicts || []).map(op=>op.operationId));
+      const newEvidence = backup.resolved.filter(op=>{
+        if (archived.has(op.operationId)) return false;
+        archived.add(op.operationId);
+        return true;
+      });
+      saved.reviewedConflicts = [...(saved.reviewedConflicts || []),...newEvidence];
+      return saved;
+    },[...archives,{id:backup.backupId,value:snapshot}]);
+    update(conflictsFor(data).length ? '競合あり' : status);
+  }
+
+  async function resolveConflict(item, choice) {
+    const sourceOperationId = item.local.sourceOperationId || item.local.operationId;
+    const copyId = choice==='copy'
+      ? 'recovered-'+Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+        new TextEncoder().encode(sourceOperationId))),byte=>byte.toString(16).padStart(2,'0')).join('')
+      : null;
+    await change(saved=>{
+      const current = conflictsFor(saved).find(entry=>entry.key===item.key);
+      if (!current || decisionToken(current)!==item.token || saved.partial || saved.historyBlocked) {
+        throw new Error('確認後に明細が更新されました。最新の内容を確認してください。');
+      }
+      const {id,cloud,local,operations,source} = current;
+      let next;
+      if (choice==='local') {
+        if (!current.canApply) {
+          throw new Error('このIDの明細は復元できません。');
+        }
+        if (cloud && (!local.value || !sameExpense(cloud,local.value))) {
+          next = {id,operationId:makeId(),action:local.value ? 'update' : 'delete',version:cloud.version,value:local.value};
+        } else if (!cloud) {
+          // Keep the original operation identity when recovering an unacknowledged insertion.
+          next = {id,operationId:local.operationId,action:local.action,version:0,value:local.value};
+        }
+      } else if (choice==='copy' && local.value && (!cloud || cloud.deleted || !sameExpense(cloud,local.value))) {
+        const prior = owns(saved.records,copyId);
+        if (prior && (prior.deleted || !sameExpense(prior,local.value))) throw new Error('別明細として保存したIDに相違があります。');
+        if (!prior) next = {id:copyId,operationId:makeId(),action:'import',version:0,value:local.value};
+      } else if (choice!=='cloud') throw new Error('選択した操作を確認してください。');
+      const ids = new Set(operations.map(op=>op.operationId));
+      if (next && (!saved.active || saved.pending.some(op=>op.id===next.id && !ids.has(op.operationId)) ||
+          saved.pending.length >= 5000)) throw new Error('先に別の変更を同期してください。');
+      const resolution = {choice,cloud,at:new Date(now()).toISOString()};
+      saved.reviewedConflicts = [...(saved.reviewedConflicts || []),...operations.map(op=>({...op,resolution}))];
+      if (source==='edit') saved.pending = saved.pending.filter(op=>!ids.has(op.operationId));
+      if (source==='recovery') saved.recovery = saved.recovery.filter(op=>!ids.has(op.operationId));
+      if (source==='import') saved.migration.report.held = saved.migration.report.held.filter(entry=>entry.id!==id);
+      if (source!=='edit') {
+        const original = expenseRows(getLegacy()).find(row=>row.id===id);
+        if (original && sameExpense(original,local.value)) {
+          Object.defineProperty(saved.reviewed,id,{value:signature(original),enumerable:true,writable:true,configurable:true});
+        }
+      }
+      if (next) saved.pending.push({...next,sourceOperationId});
       return saved;
     });
-    update(data.pending.some(op=>op.conflict) || data.migration?.report?.held.length ? '競合あり' : '未送信');
+    update(conflictsFor(data).length ? '競合あり' : '未送信',true);
     schedule();
   }
 
   return {
-    load,sync,beginMigration,write,keepCloud,visibleExpenses,legacyCandidates,canShowZero,
+    load,sync,beginMigration,write,inspectConflict,resolveConflict,refreshForReview,stageRecovery,visibleExpenses,legacyCandidates,canShowZero,
+    hasCompleteView:()=>data.complete && !data.partial && !data.historyBlocked && (data.active || (!failure && online())),
     isActive:()=>data.active,
     isKnownId:id=>Boolean(owns(data.records,id) || data.pending.some(op=>op.id===id)),
     knownRecords:()=>[...new Set([...Object.keys(data.records),...data.pending.map(op=>op.id)])]
       .map(id=>projected(data,id)).filter(Boolean),
     status:()=>({status,failure,active:data.active,unavailable,waitingMigration:Boolean(data.migration && !data.migration.report),
       migrationProgress:data.migration && {sent:data.migration.next,total:data.migration.operations.length},
-      report:data.migration?.report,conflicts:data.pending.filter(op=>op.conflict)}),
+      report:data.migration?.report,conflicts:conflictsFor(data)}),
     close:()=>{ closed = true; clearTimeout(timer); abort.abort(); },
   };
 }

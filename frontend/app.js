@@ -139,9 +139,16 @@ function formatMoney(value) {
 function formatHours(minutes) {
   return `${(minutes / 60).toFixed(2).replace(/\.0+$|(?<=\.[0-9])0$/, "")}時間`;
 }
-function saveState() {
+function saveState({writeExpenses=false,expectedExpenses} = {}) {
   if (!activeStorageKey) return;
-  savePersonalState(localStorage, activeStorageKey, state);
+  const raw = localStorage.getItem(activeStorageKey);
+  const storedExpenses = raw===null ? {} : (JSON.parse(raw)?.expenses ?? {});
+  if (writeExpenses && JSON.stringify(storedExpenses)!==JSON.stringify(expectedExpenses ?? {})) {
+    throw new Error("別のタブで支出が更新されました。内容を開き直してください。");
+  }
+  savePersonalState(localStorage, activeStorageKey, {
+    ...state, expenses:writeExpenses || raw===null ? state.expenses : storedExpenses,
+  });
 }
 function changeMonth(month, offset) {
   return new Date(month.getFullYear(), month.getMonth() + offset, 1);
@@ -496,9 +503,11 @@ async function importLegacy() {
         await requestJson("/api/groups/claim", { payload:{ groupId:group.groupId, memberId:group.memberId, memberToken:group.memberToken } });
       }
     }
+    const expectedExpenses = state.expenses;
     Object.assign(state, mergeLegacyNonEventState(state, importedState));
     state.groups = (await requestJson("/api/groups/mine", { payload:{} })).groups || [];
-    saveState();
+    try { saveState({writeExpenses:true,expectedExpenses}); }
+    catch (error) { state.expenses = expectedExpenses; throw error; }
     for (const group of groups) delete group.memberToken;
     if (legacy.shared) delete legacy.shared.memberToken;
     localStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(legacy));
@@ -831,6 +840,13 @@ $("personal-backup-import-file").addEventListener("change", async (event) => {
 document.addEventListener("visibilitychange",()=> {if(!document.hidden && currentUser) void personalSync?.sync();});
 window.addEventListener("storage", event => {
   if (event.key === "daysync-session-owner" && currentUser && event.newValue !== currentUser.id) showExpiredSession();
+  if (activeStorageKey && event.key === activeStorageKey && event.newValue !== null) {
+    const stored = loadState(activeStorageKey).expenses;
+    if (JSON.stringify(stored)!==JSON.stringify(state.expenses)) {
+      state.expenses = stored;
+      if (!$("page-money").hidden && !$("page-budget").hidden) budget.refresh();
+    }
+  }
 });
 window.addEventListener("online",()=> {if(currentUser) void personalSync?.sync();});
 window.addEventListener("focus",()=> {if(currentUser) void personalSync?.sync();});

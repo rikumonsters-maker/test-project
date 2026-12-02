@@ -114,4 +114,38 @@ describe('private expense sync on local D1',()=>{
     expect((await batch([{...base,extra:'x'.repeat(33*1024)}])).status).toBe(413);
     expect((await pull()).data.records.some((row:any)=>row.id===base.id)).toBe(false);
   });
+
+  it('commits and replays a full 20-operation batch, and rejects a cursor beyond the current history',async()=>{
+    await activate();
+    const operations = Array.from({length:20},(_,index)=>({
+      id:'limit-'+index,operationId:'batch-limit-'+index,action:'import',version:0,
+      value:{...value,note:'照'.repeat(80)},
+    }));
+    const first = await batch(operations);
+    expect(first.status).toBe(200);
+    expect(first.data.outcomes).toHaveLength(20);
+    expect(first.data.outcomes.every((entry:{outcome:string})=>entry.outcome==='applied')).toBe(true);
+    const current = (await pull()).data.cursor;
+    expect((await batch(operations)).data).toEqual(first.data);
+    expect((await pull(owner,current)).data.records).toEqual([]);
+    expect(await pull(owner,current+1)).toMatchObject({status:409,data:{resetCursor:true}});
+  });
+
+  it('cascades user deletion to activation, expenses, receipts and the session without deleting another account',async()=>{
+    const victim = await createAccount();
+    await activate(victim);
+    await activate(other);
+    const first = {id:'delete-account-row',operationId:'create-account-row',action:'create',version:0,value};
+    expect((await batch([first],victim)).data.outcomes[0].outcome).toBe('applied');
+    expect((await batch([first],other)).data.outcomes[0].outcome).toBe('applied');
+    await env.DB.prepare('DELETE FROM users WHERE id=?').bind(victim.id).run();
+    const counts = await env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM expense_sync_users WHERE user_id=?1) activation,
+      (SELECT COUNT(*) FROM account_expenses WHERE user_id=?1) expenses,
+      (SELECT COUNT(*) FROM expense_sync_operations WHERE user_id=?1) operations`).bind(victim.id).first();
+    expect(counts).toEqual({activation:0,expenses:0,operations:0});
+    expect((await pull(victim)).status).toBe(401);
+    expect((await pull(other)).data.records).toContainEqual(expect.objectContaining({id:first.id}));
+    expect((await env.DB.prepare('PRAGMA foreign_key_check').all()).results).toEqual([]);
+  });
 });
